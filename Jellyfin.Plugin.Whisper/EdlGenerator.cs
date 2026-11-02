@@ -141,17 +141,16 @@ public class EdlGenerator
 
         for (var i = 0; i < timedTokens.Count; i++)
         {
-            // t_dtw is in centiseconds and marks only where the token starts.
-            var startMs = (long)(timedTokens[i].DtwTime!.Value * 10);
-            var nextStartMs = i + 1 < timedTokens.Count
-                ? (long)(timedTokens[i + 1].DtwTime!.Value * 10)
-                : startMs + MaxDtwTokenMs;
+            // t_dtw is in centiseconds. Muting and re-transcribing showed it lands at the end
+            // of the spoken token, not the start, so the token spans from the previous t_dtw.
+            var endMs = (long)(timedTokens[i].DtwTime!.Value * 10);
+            var previousEndMs = i > 0 ? (long)(timedTokens[i - 1].DtwTime!.Value * 10) : endMs;
 
             timedTokens[i].Offsets = new WhisperJsonOffsets
             {
-                From = startMs,
-                // The gap before the next token can span a long pause; don't mute all of it.
-                To = Math.Clamp(nextStartMs, startMs, startMs + MaxDtwTokenMs),
+                // The gap after the previous token can span a long pause; don't mute all of it.
+                From = Math.Clamp(previousEndMs, endMs - MaxDtwTokenMs, endMs),
+                To = endMs,
             };
         }
     }
@@ -171,15 +170,17 @@ public class EdlGenerator
                 continue;
             }
 
-            // Match single words against each token.
-            foreach (var token in segment.Tokens)
+            // whisper splits some words across tokens (" sh", "itting"), so match whole words
+            // and also each piece, which keeps matching words like "ass" in " ass", "es".
+            foreach (var word in GroupTokensIntoWords(segment.Tokens))
             {
-                var clean = StripPunctuation(token.Text.Trim());
-                if (clean.Length > 0 && singleWords.Contains(clean))
+                var clean = string.Concat(word.Select(t => StripPunctuation(t.Text)));
+                if (singleWords.Contains(clean)
+                    || word.Any(t => singleWords.Contains(StripPunctuation(t.Text))))
                 {
                     regions.Add(new MuteRegion(
-                        Math.Max(0, token.Offsets.From - bufferMs),
-                        token.Offsets.To + bufferMs,
+                        Math.Max(0, word[0].Offsets.From - bufferMs),
+                        word[^1].Offsets.To + bufferMs,
                         clean));
                 }
             }
@@ -244,6 +245,34 @@ public class EdlGenerator
         }
 
         return regions;
+    }
+
+    private static List<List<WhisperJsonToken>> GroupTokensIntoWords(List<WhisperJsonToken> tokens)
+    {
+        var words = new List<List<WhisperJsonToken>>();
+        var continuesWord = false;
+        foreach (var token in tokens)
+        {
+            // Special tokens such as "[_TT_150]" carry no speech.
+            if (StripPunctuation(token.Text).Length == 0 || token.Text.StartsWith("[_", StringComparison.Ordinal))
+            {
+                continuesWord = false;
+                continue;
+            }
+
+            if (continuesWord && !token.Text.StartsWith(' '))
+            {
+                words[^1].Add(token);
+            }
+            else
+            {
+                words.Add(new List<WhisperJsonToken> { token });
+            }
+
+            continuesWord = true;
+        }
+
+        return words;
     }
 
     private static string StripPunctuation(string text)
@@ -365,7 +394,7 @@ public class WhisperJsonToken
     public double Probability { get; set; }
 
     /// <summary>
-    /// Gets or sets the DTW-aligned token start time in centiseconds, or -1 when unavailable.
+    /// Gets or sets the DTW-aligned token time in centiseconds, or -1 when unavailable.
     /// Present only when whisper-cli ran with --dtw (older versions omit it otherwise).
     /// </summary>
     [JsonPropertyName("t_dtw")]

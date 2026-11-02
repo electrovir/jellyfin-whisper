@@ -83,7 +83,7 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>
     /// Gets or sets the buffer in milliseconds added before and after each muted region.
-    /// Helps ensure the muted word is fully covered. Default: 150ms.
+    /// Helps ensure the muted word is fully covered. Default: 250ms.
     /// </summary>
-    public int EdlBufferMs { get; set; } = 150;
+    public int EdlBufferMs { get; set; } = 250;
 }

@@ -89,7 +89,7 @@
                                    min="0" max="1000" step="10" />
                             <div class="fieldDescription">
                                 Milliseconds of buffer added before and after each muted word.
-                                Default: 150.
+                                Default: 250.
                             </div>
                         </div>
                     </div>
@@ -141,7 +141,7 @@
                         document.querySelector('#WhisperModel').value = config.WhisperModel || '';
                         document.querySelector('#WhisperDtwPreset').value = config.WhisperDtwPreset || '';
                         document.querySelector('#MuteWords').value = config.MuteWords || '';
-                        document.querySelector('#EdlBufferMs').value = config.EdlBufferMs || 150;
+                        document.querySelector('#EdlBufferMs').value = config.EdlBufferMs || 250;
                         Dashboard.hideLoadingMsg();
                     });
                 });
@@ -156,7 +156,7 @@
                         config.WhisperModel = document.querySelector('#WhisperModel').value;
                         config.WhisperDtwPreset = document.querySelector('#WhisperDtwPreset').value;
                         config.MuteWords = document.querySelector('#MuteWords').value;
-                        config.EdlBufferMs = parseInt(document.querySelector('#EdlBufferMs').value, 10) || 150;
+                        config.EdlBufferMs = parseInt(document.querySelector('#EdlBufferMs').value, 10) || 250;
                         ApiClient.updatePluginConfiguration(WhisperConfig.pluginUniqueId, config).then(function (result) {
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         });
