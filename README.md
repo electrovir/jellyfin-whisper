@@ -142,18 +142,19 @@ Files are processed one at a time in a background queue. For each media file:
 1. ffmpeg extracts audio as 16 kHz mono WAV (required by whisper.cpp).
 2. whisper.cpp transcribes the audio with `--output-json-full` for word-level timestamps.
 3. The EDL generator scans tokens against the mute word list, adds the configured buffer around matches, merges overlapping regions, and writes the `.edl` file.
-4. For each English audio track in the MKV, a filtered copy is created with the muted words silenced (volume=0) and added as a new track named "(filtered) Original Track Name".
-5. The filtered tracks are set as default. Users can switch to the original unfiltered tracks in their player at any time.
+4. For each English audio track in the MKV, a filtered copy is created with the muted words silenced (volume=0) and added as a new track named `(filtered) <original track name> [<source codec>]`. Commentary tracks are skipped.
+5. One filtered track becomes the only default audio track. Users can switch to the original unfiltered tracks in their player at any time.
 6. The intermediate WAV is cleaned up.
 
 ### Filtered Audio Tracks
 
-The plugin adds new audio tracks to your MKV files with profanity muted. The original audio tracks are **never modified or removed**.
+The plugin adds new audio tracks to your MKV files with profanity muted. The original audio is **never re-encoded or removed**. Only its default flag changes, and the original that was default gets a tag so it can get default back.
 
-- Filtered tracks are named `(filtered) <original track name>` (e.g., "(filtered) Stereo")
-- Filtered tracks are set as the default audio track
+- Every English track gets a filtered copy except commentary tracks (flagged as commentary or titled with "commentary"), since the mute times follow the main dialogue
+- Filtered tracks are named `(filtered) <original track name> [<source codec>]` (e.g., "(filtered) Stereo [Dolby Digital]")
+- One filtered track becomes the only default audio track. The original that was default is tagged, so removing the filtered tracks hands default back to it
 - Original tracks remain selectable in the player
-- Encoded as AAC (256 kbps for stereo, 640 kbps for surround)
+- Encoded to match the source where possible: Dolby Digital and Dolby Digital Plus stay as they are, DTS and TrueHD become Dolby Digital, FLAC and PCM become FLAC, and everything else becomes AAC (256 kbps for stereo, 640 kbps for surround on lossy codecs)
 - Works with direct play on all clients -- no transcoding needed
 - Fully reversible: regenerate EDL files to re-create filtered tracks with a different word list
 
@@ -190,7 +191,7 @@ All endpoints require admin authentication.
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/Whisper/RegenerateEdls` | Regenerate EDL files from existing transcriptions and clear `.edl-applied` markers for re-filtering. |
+| `POST` | `/Whisper/RegenerateEdls` | Starts regenerating EDL files from existing transcriptions in the background and clears `.edl-applied` markers for re-filtering. Returns immediately. |
 | `POST` | `/Whisper/WipeAllMarkers` | Wipe all `.complete` markers and re-queue everything. |
 | `POST` | `/Whisper/ProcessItem/{itemId}` | Delete existing output and re-process a single item. |
 

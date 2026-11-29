@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -21,6 +20,11 @@ public class AudioTrackFilterer
 {
     private const string FilteredTrackPrefix = "(filtered) ";
 
+    /// <summary>
+    /// Stream tag marking the original track that was default before filtering, so removal can hand default back.
+    /// </summary>
+    private const string WasDefaultTag = "WHISPER_WAS_DEFAULT";
+
     private readonly string _ffmpegPath;
     private readonly ILogger _logger;
 
@@ -39,49 +43,35 @@ public class AudioTrackFilterer
     /// </summary>
     public async Task FilterAsync(string mediaPath, string edlPath, CancellationToken cancellationToken)
     {
-        if (!System.IO.File.Exists(edlPath))
+        var muteRegions = System.IO.File.Exists(edlPath) ? ParseEdl(edlPath) : new List<MuteRegion>();
+        var whisperDir = Path.GetDirectoryName(edlPath)!;
+        var probeOutput = await ProbeAudioStreamsAsync(mediaPath, cancellationToken).ConfigureAwait(false);
+
+        // Remove filtered tracks from an earlier run first, including when the new EDL mutes nothing.
+        var existingFilteredStreams = probeOutput.Streams.Where(IsFilteredTrack).ToList();
+        if (existingFilteredStreams.Count > 0)
         {
-            WhisperFileLogger.Info($"No EDL file found, skipping audio filtering for: {mediaPath}");
-            return;
+            WhisperFileLogger.Info($"Removing {existingFilteredStreams.Count} existing filtered track(s) from: {mediaPath}");
+            await RemoveFilteredTracksAsync(mediaPath, probeOutput.Streams, probeOutput.FormatName, whisperDir, cancellationToken)
+                .ConfigureAwait(false);
+
+            // Re-probe after removal to get updated stream indices.
+            probeOutput = await ProbeAudioStreamsAsync(mediaPath, cancellationToken).ConfigureAwait(false);
         }
 
-        var muteRegions = ParseEdl(edlPath);
         if (muteRegions.Count == 0)
         {
             WhisperFileLogger.Info($"EDL has no mute regions, skipping audio filtering for: {mediaPath}");
             return;
         }
 
-        var whisperDir = Path.GetDirectoryName(edlPath)!;
-        var probeOutput = await ProbeAudioStreamsAsync(mediaPath, cancellationToken).ConfigureAwait(false);
         var streams = probeOutput.Streams;
-        var formatName = probeOutput.FormatName;
-        var englishStreams = streams
-            .Where(s => IsEnglishTrack(s))
-            .ToList();
-
+        // The mute times come from the main dialogue, so they don't line up with a commentary track.
+        var englishStreams = streams.Where(s => IsEnglishTrack(s) && !s.IsCommentary).ToList();
         if (englishStreams.Count == 0)
         {
-            WhisperFileLogger.Info($"No English audio tracks found, skipping audio filtering for: {mediaPath}");
+            WhisperFileLogger.Info($"No English non-commentary audio tracks found, skipping audio filtering for: {mediaPath}");
             return;
-        }
-
-        // If filtered tracks already exist, remove them first so we can re-create with updated EDL.
-        var existingFilteredStreams = streams
-            .Where(s => (s.Title ?? string.Empty).StartsWith(FilteredTrackPrefix, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        if (existingFilteredStreams.Count > 0)
-        {
-            WhisperFileLogger.Info($"Removing {existingFilteredStreams.Count} existing filtered track(s) from: {mediaPath}");
-            await RemoveFilteredTracksAsync(mediaPath, streams, existingFilteredStreams, formatName, whisperDir, cancellationToken)
-                .ConfigureAwait(false);
-
-            // Re-probe after removal to get updated stream indices.
-            probeOutput = await ProbeAudioStreamsAsync(mediaPath, cancellationToken).ConfigureAwait(false);
-            streams = probeOutput.Streams;
-            formatName = probeOutput.FormatName;
-            englishStreams = streams.Where(s => IsEnglishTrack(s)).ToList();
         }
 
         var volumeFilter = BuildVolumeFilter(muteRegions);
@@ -89,10 +79,10 @@ public class AudioTrackFilterer
 
         try
         {
-            var args = BuildFfmpegArgs(mediaPath, tempPath, streams, englishStreams, volumeFilter, formatName);
+            var args = BuildFfmpegArgs(mediaPath, tempPath, streams, englishStreams, volumeFilter, probeOutput.FormatName);
             WhisperFileLogger.Info($"Adding {englishStreams.Count} filtered audio track(s) to: {mediaPath}");
 
-            var exitCode = await RunProcessAsync(_ffmpegPath, args, "ffmpeg-filter", cancellationToken)
+            var exitCode = await ProcessRunner.RunLoggedAsync(_ffmpegPath, args, "ffmpeg-filter", _logger, cancellationToken)
                 .ConfigureAwait(false);
 
             if (exitCode != 0)
@@ -125,30 +115,59 @@ public class AudioTrackFilterer
     private async Task RemoveFilteredTracksAsync(
         string mediaPath,
         List<AudioStreamInfo> allStreams,
-        List<AudioStreamInfo> filteredStreams,
         string formatName,
         string whisperDir,
         CancellationToken cancellationToken)
     {
         var tempPath = Path.Combine(whisperDir, "removing.tmp");
-        var filteredIndices = new HashSet<int>(filteredStreams.Select(s => s.Index));
 
-        // Build ffmpeg args that map all streams EXCEPT the filtered ones.
+        // Map all streams, then drop the filtered ones by absolute stream index.
         var args = new List<string>
         {
             "-i",
-            $"\"{mediaPath}\"",
+            mediaPath,
+            "-map",
+            "0",
         };
 
-        // We need to use ffprobe's full stream list (not just audio) for correct mapping.
-        // Map all streams, skip filtered audio by absolute index.
-        args.Add("-map");
-        args.Add("0");
-
-        foreach (var idx in filteredIndices)
+        var filteredStreams = allStreams.Where(IsFilteredTrack).ToList();
+        foreach (var stream in filteredStreams)
         {
-            args.Add($"-map");
-            args.Add($"-0:{idx}");
+            args.Add("-map");
+            args.Add($"-0:{stream.Index}");
+        }
+
+        // Filtering unset default on the originals, so hand it back to the ones that had it.
+        var remainingStreams = allStreams.Where(s => !IsFilteredTrack(s)).ToList();
+        var newDefaultIndexes = remainingStreams
+            .Select((s, index) => (s, index))
+            .Where(pair => pair.s.WasDefault)
+            .Select(pair => pair.index)
+            .ToList();
+        foreach (var index in newDefaultIndexes)
+        {
+            args.Add($"-metadata:s:a:{index}");
+            args.Add($"{WasDefaultTag}=");
+        }
+
+        if (newDefaultIndexes.Count == 0)
+        {
+            // Older versions and containers that drop custom tags have no marker, so fall back to the
+            // original the default filtered track was made from. Older titles lack the codec label.
+            var defaultFilteredTitle = (filteredStreams.FirstOrDefault(s => s.IsDefault) ?? filteredStreams[0]).Title;
+            var fallbackIndex = remainingStreams.FindIndex(s =>
+                BuildFilteredTitle(s) == defaultFilteredTitle
+                || $"{FilteredTrackPrefix}{GetDisplayTitle(s)}" == defaultFilteredTitle);
+            if (fallbackIndex >= 0)
+            {
+                newDefaultIndexes.Add(fallbackIndex);
+            }
+        }
+
+        foreach (var index in newDefaultIndexes)
+        {
+            args.Add($"-disposition:a:{index}");
+            args.Add("+default");
         }
 
         args.Add("-c");
@@ -156,11 +175,11 @@ public class AudioTrackFilterer
         args.Add("-f");
         args.Add(formatName);
         args.Add("-y");
-        args.Add($"\"{tempPath}\"");
+        args.Add(tempPath);
 
         try
         {
-            var exitCode = await RunProcessAsync(_ffmpegPath, string.Join(" ", args), "ffmpeg-remove-filtered", cancellationToken)
+            var exitCode = await ProcessRunner.RunLoggedAsync(_ffmpegPath, args, "ffmpeg-remove-filtered", _logger, cancellationToken)
                 .ConfigureAwait(false);
 
             if (exitCode != 0)
@@ -224,7 +243,7 @@ public class AudioTrackFilterer
         return string.Join(",", filters);
     }
 
-    private static string BuildFfmpegArgs(
+    private static List<string> BuildFfmpegArgs(
         string inputPath,
         string outputPath,
         List<AudioStreamInfo> allStreams,
@@ -234,14 +253,14 @@ public class AudioTrackFilterer
     {
         // Strategy:
         // -map 0 copies all existing streams (video, audio, subtitles, etc.)
-        // For each English audio stream, we add another -map 0:a:N to create the filtered copy.
-        // The filtered copies get encoded with AAC and the volume filter applied.
+        // For each English audio stream, we add another -map 0:N to create the filtered copy.
+        // The filtered copies are re-encoded (see GetEncoderForCodec) with the volume filter applied.
         // Original streams are copied as-is.
 
         var args = new List<string>
         {
             "-i",
-            $"\"{inputPath}\"",
+            inputPath,
             "-map",
             "0",
         };
@@ -257,10 +276,10 @@ public class AudioTrackFilterer
         args.Add("-c");
         args.Add("copy");
 
-        // Count total audio streams in original to know the output audio index offset.
+        // The probe only lists audio streams, so this is the output audio index of the first filtered copy.
         var originalAudioCount = allStreams.Count;
 
-        // A previous filtering pass unset default on the originals, so on a re-filter none of them is default.
+        // Filtered tracks were removed first, which handed default back to the original that had it.
         var defaultStream = englishStreams.FirstOrDefault(s => s.IsDefault) ?? englishStreams[0];
 
         // Encode and filter each new audio track.
@@ -283,48 +302,38 @@ public class AudioTrackFilterer
             args.Add($"-ac:a:{outputAudioIndex}");
             args.Add(outputChannels.ToString(CultureInfo.InvariantCulture));
             args.Add($"-filter:a:{outputAudioIndex}");
-            args.Add($"\"{volumeFilter}\"");
+            args.Add(volumeFilter);
 
-            // Use the original track title.
-            var originalTitle = string.IsNullOrWhiteSpace(stream.Title)
-                ? $"Track {stream.Index}"
-                : stream.Title;
-            var sourceCodecLabel = GetSourceCodecLabel(stream.CodecName, stream.Profile);
             args.Add($"-metadata:s:a:{outputAudioIndex}");
-            args.Add($"title=\"{FilteredTrackPrefix}{originalTitle} [{sourceCodecLabel}]\"");
+            args.Add($"title={BuildFilteredTitle(stream)}");
             args.Add($"-metadata:s:a:{outputAudioIndex}");
             args.Add("language=eng");
 
-            // Only set one filtered track as default.
-            if (stream == defaultStream)
-            {
-                args.Add($"-disposition:a:{outputAudioIndex}");
-                args.Add("default");
-            }
-            else
-            {
-                args.Add($"-disposition:a:{outputAudioIndex}");
-                args.Add("0");
-            }
+            // Only one filtered track is default. The copy inherits the source's flags, so only toggle default.
+            args.Add($"-disposition:a:{outputAudioIndex}");
+            args.Add(stream == defaultStream ? "+default" : "-default");
         }
 
-        // Unset default on original audio tracks that have a filtered copy.
-        var filteredIndices = new HashSet<int>(englishStreams.Select(s => s.Index));
+        // Unset default on every original, including a non-English one, so the filtered track is the only default.
+        // "-default" changes just that flag; "0" would also clear flags like "comment".
         for (var i = 0; i < originalAudioCount; i++)
         {
-            if (filteredIndices.Contains(allStreams[i].Index))
+            if (allStreams[i].IsDefault)
             {
-                args.Add($"-disposition:a:{i}");
-                args.Add("0");
+                args.Add($"-metadata:s:a:{i}");
+                args.Add($"{WasDefaultTag}=1");
             }
+
+            args.Add($"-disposition:a:{i}");
+            args.Add("-default");
         }
 
         args.Add("-f");
         args.Add(formatName);
         args.Add("-y");
-        args.Add($"\"{outputPath}\"");
+        args.Add(outputPath);
 
-        return string.Join(" ", args);
+        return args;
     }
 
     private static string GetSourceCodecLabel(string codecName, string profile)
@@ -368,24 +377,45 @@ public class AudioTrackFilterer
 
     /// <summary>
     /// Returns the stream index of the original audio track to transcribe, or null when there is no audio.
-    /// Filtered tracks are skipped because their mute words are already silenced.
+    /// Filtered tracks are skipped because their mute words are already silenced. Commentary tracks
+    /// are picked only when nothing else exists, since the mutes must follow the main dialogue.
     /// </summary>
     public async Task<int?> FindTranscriptionStreamIndexAsync(string mediaPath, CancellationToken cancellationToken)
     {
         var probeOutput = await ProbeAudioStreamsAsync(mediaPath, cancellationToken).ConfigureAwait(false);
 
         return probeOutput.Streams
-            .Where(s => !(s.Title ?? string.Empty).StartsWith(FilteredTrackPrefix, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(IsEnglishTrack)
+            .Where(s => !IsFilteredTrack(s))
+            .OrderByDescending(s => !s.IsCommentary)
+            .ThenByDescending(IsEnglishTrack)
             .ThenByDescending(s => s.IsDefault)
             .ThenByDescending(s => s.Channels)
             .Select(s => (int?)s.Index)
             .FirstOrDefault();
     }
 
+    /// <summary>
+    /// Title of the filtered copy of <paramref name="stream"/>. Includes the source codec, so two
+    /// originals that share a title but not a codec still get distinct filtered titles.
+    /// </summary>
+    private static string BuildFilteredTitle(AudioStreamInfo stream)
+    {
+        return $"{FilteredTrackPrefix}{GetDisplayTitle(stream)} [{GetSourceCodecLabel(stream.CodecName, stream.Profile)}]";
+    }
+
+    private static string GetDisplayTitle(AudioStreamInfo stream)
+    {
+        return string.IsNullOrWhiteSpace(stream.Title) ? $"Track {stream.Index}" : stream.Title;
+    }
+
+    private static bool IsFilteredTrack(AudioStreamInfo stream)
+    {
+        return stream.Title.StartsWith(FilteredTrackPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsEnglishTrack(AudioStreamInfo stream)
     {
-        var lang = (stream.Language ?? string.Empty).ToLowerInvariant();
+        var lang = stream.Language.ToLowerInvariant();
         return lang == "eng" || lang == "en" || lang == "english" || lang == string.Empty;
     }
 
@@ -394,59 +424,31 @@ public class AudioTrackFilterer
     /// </summary>
     internal static string GetFfprobePath(string ffmpegPath)
     {
+        // Keep ffmpeg's extension so "ffmpeg.exe" finds "ffprobe.exe" on Windows.
         var ffprobePath = Path.Combine(
             Path.GetDirectoryName(ffmpegPath) ?? string.Empty,
-            "ffprobe");
+            "ffprobe" + Path.GetExtension(ffmpegPath));
 
-        // If ffprobe doesn't exist next to ffmpeg, try the path without directory
-        // (in case ffmpeg is just "ffmpeg" on PATH).
-        if (!System.IO.File.Exists(ffprobePath))
-        {
-            ffprobePath = ffmpegPath.Replace("ffmpeg", "ffprobe");
-        }
-
-        return ffprobePath;
+        // When ffmpeg is a bare name resolved from PATH, resolve ffprobe from PATH too.
+        return System.IO.File.Exists(ffprobePath) ? ffprobePath : "ffprobe";
     }
 
     private async Task<ProbeOutput> ProbeAudioStreamsAsync(
         string mediaPath,
         CancellationToken cancellationToken)
     {
-        // Use ffprobe to get audio stream info as JSON.
-        var ffprobePath = GetFfprobePath(_ffmpegPath);
+        var result = await ProcessRunner.RunAsync(
+            GetFfprobePath(_ffmpegPath),
+            new[] { "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-select_streams", "a", mediaPath },
+            cancellationToken).ConfigureAwait(false);
 
-        var args = $"-v quiet -print_format json -show_format -show_streams -select_streams a \"{mediaPath}\"";
-
-        using var process = new Process
+        if (result.ExitCode != 0)
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = ffprobePath,
-                Arguments = args,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            },
-        };
-
-        process.Start();
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-        var stdout = await stdoutTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            var stderr = await stderrTask.ConfigureAwait(false);
             throw new InvalidOperationException(
-                $"ffprobe failed (exit code {process.ExitCode}): {stderr}");
+                $"ffprobe failed (exit code {result.ExitCode}): {result.Stderr}");
         }
 
-        var probeResult = JsonSerializer.Deserialize<FfprobeResult>(stdout);
+        var probeResult = JsonSerializer.Deserialize<FfprobeResult>(result.Stdout);
 
         var audioStreams = (probeResult?.Streams ?? new List<FfprobeStream>())
             .Select(s => new AudioStreamInfo
@@ -458,6 +460,9 @@ public class AudioTrackFilterer
                 CodecName = s.CodecName ?? string.Empty,
                 Profile = s.Profile ?? string.Empty,
                 IsDefault = s.Disposition?.Default == 1,
+                WasDefault = s.Tags?.WasDefault == "1",
+                IsCommentary = s.Disposition?.Comment == 1
+                    || (s.Tags?.Title ?? string.Empty).Contains("commentary", StringComparison.OrdinalIgnoreCase),
             })
             .ToList();
 
@@ -469,59 +474,6 @@ public class AudioTrackFilterer
         }
 
         return new ProbeOutput(audioStreams, formatName);
-    }
-
-    private async Task<int> RunProcessAsync(
-        string fileName,
-        string arguments,
-        string processName,
-        CancellationToken cancellationToken)
-    {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            },
-        };
-
-        process.Start();
-
-        using var registration = cancellationToken.Register(() =>
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                // Process may have already exited.
-            }
-        });
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-        var stderr = await stderrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            _logger.LogError(
-                "{ProcessName} failed (exit code {ExitCode}). stderr:\n{Stderr}",
-                processName,
-                process.ExitCode,
-                stderr);
-            WhisperFileLogger.Error($"{processName} failed (exit code {process.ExitCode}). stderr: {stderr}");
-        }
-
-        return process.ExitCode;
     }
 
     private sealed record MuteRegion(double Start, double End);
@@ -543,6 +495,10 @@ public class AudioTrackFilterer
         public string Profile { get; set; } = string.Empty;
 
         public bool IsDefault { get; set; }
+
+        public bool IsCommentary { get; set; }
+
+        public bool WasDefault { get; set; }
     }
 
     // --- ffprobe JSON models ---
@@ -587,6 +543,9 @@ public class AudioTrackFilterer
     {
         [JsonPropertyName("default")]
         public int Default { get; set; }
+
+        [JsonPropertyName("comment")]
+        public int Comment { get; set; }
     }
 
     private sealed class FfprobeTags
@@ -596,5 +555,8 @@ public class AudioTrackFilterer
 
         [JsonPropertyName("title")]
         public string? Title { get; set; }
+
+        [JsonPropertyName(WasDefaultTag)]
+        public string? WasDefault { get; set; }
     }
 }
