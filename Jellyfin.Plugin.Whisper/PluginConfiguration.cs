@@ -1,3 +1,5 @@
+using System;
+using System.IO;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.Whisper;
@@ -22,9 +24,9 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>
     /// Gets or sets the full file path to a downloaded whisper model (.bin file).
     /// Passed directly to whisper-cli's --model flag.
-    /// Must be set before the plugin can process media.
+    /// A leading ~ is the home folder of the user Jellyfin runs as.
     /// </summary>
-    public string WhisperModel { get; set; } = string.Empty;
+    public string WhisperModel { get; set; } = "~/ggml-medium.bin";
 
     /// <summary>
     /// Gets or sets the whisper-cli --dtw preset matching <see cref="WhisperModel"/>
@@ -88,4 +90,20 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Helps ensure the muted word is fully covered. Default: 250ms.
     /// </summary>
     public int EdlBufferMs { get; set; } = 250;
+
+    /// <summary>
+    /// Replaces a leading ~ in a path setting with the home folder of the user Jellyfin runs as.
+    /// Starting a process or checking a file doesn't expand ~ the way a shell does.
+    /// </summary>
+    internal static string ExpandHomePath(string path)
+    {
+        var trimmed = path.Trim();
+        if (trimmed != "~" && !trimmed.StartsWith("~/", StringComparison.Ordinal) && !trimmed.StartsWith("~\\", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return trimmed.Length == 1 ? home : Path.Combine(home, trimmed[2..]);
+    }
 }

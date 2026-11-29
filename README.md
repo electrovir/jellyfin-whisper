@@ -52,7 +52,7 @@ You also need a whisper model file. The `--model` flag requires a **full file pa
 curl -L -o ~/ggml-medium.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin
 ```
 
-Then set the "Whisper Model" field in the plugin config to the full path (e.g. `~/ggml-medium.bin`).
+The "Whisper Model" field defaults to `~/ggml-medium.bin`, so this download works as-is when you run it as the user Jellyfin runs as. Otherwise set the field to the model's path. In every path setting, `~` is the Jellyfin user's home folder.
 
 Available models (trade-off between speed and accuracy): `ggml-tiny.bin`, `ggml-base.bin`, `ggml-small.bin`, `ggml-medium.bin`, `ggml-large.bin`. Browse all models at https://huggingface.co/ggerganov/whisper.cpp/tree/main
 
@@ -85,7 +85,7 @@ Open **Dashboard > Plugins > Whisper Transcription** in the Jellyfin web UI.
 |---|---|---|
 | **whisper-cpp Binary Path** | `/opt/homebrew/bin/whisper-cli` | Full path to the whisper-cli binary. See [Finding binary paths](#finding-binary-paths) below. |
 | **ffmpeg Binary Path** | `ffmpeg` | Path to ffmpeg. Usually already available in Jellyfin. |
-| **Whisper Model** | *(empty - must be set)* | Full file path to a downloaded `.bin` model file (e.g. `~/ggml-medium.bin`). See [Prerequisites](#whisper-cpp). |
+| **Whisper Model** | `~/ggml-medium.bin` | Path to a downloaded `.bin` model file. `~` is the home folder of the user Jellyfin runs as. See [Prerequisites](#whisper-cpp). |
 | **Word Timing (DTW) Preset** | Auto | Passes `--dtw <preset> --no-flash-attn` to whisper-cli for accurate per-word timestamps. Auto picks the preset from the model file name (`ggml-medium.bin` is `medium`, `ggml-large-v3-turbo-q5_0.bin` is `large.v3.turbo`); pick one manually for a renamed model. Without DTW, word times are estimated and mutes can be off by seconds. Only affects newly transcribed files. |
 | **Mute Words / Phrases** | Common profanity list | One word or phrase per line. Case-insensitive. Punctuation is stripped when matching. A word also matches with a plural or possessive ending (`asses`, `fucks`, `christ's`). Multi-word phrases match consecutive whole words, even when whisper splits the phrase across segments. |
 | **EDL Buffer (ms)** | `250` | Milliseconds of buffer added before and after each muted word to ensure full coverage. |

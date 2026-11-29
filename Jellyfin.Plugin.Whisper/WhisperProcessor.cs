@@ -35,6 +35,9 @@ public class WhisperProcessor
     private static readonly string[] TextSubtitleCodecs = { "subrip", "ass", "ssa", "mov_text", "webvtt", "text" };
 
     private readonly PluginConfiguration _config;
+    private readonly string _ffmpegPath;
+    private readonly string _whisperCppPath;
+    private readonly string _whisperModelPath;
     private readonly ILogger _logger;
 
     /// <summary>
@@ -43,6 +46,9 @@ public class WhisperProcessor
     public WhisperProcessor(PluginConfiguration config, ILogger logger)
     {
         _config = config;
+        _ffmpegPath = PluginConfiguration.ExpandHomePath(config.FfmpegPath);
+        _whisperCppPath = PluginConfiguration.ExpandHomePath(config.WhisperCppPath);
+        _whisperModelPath = PluginConfiguration.ExpandHomePath(config.WhisperModel);
         _logger = logger;
     }
 
@@ -120,7 +126,7 @@ public class WhisperProcessor
     private async Task FilterAndMarkAppliedAsync(string mediaPath, string edlPath, CancellationToken cancellationToken)
     {
         var edlWriteTime = File.GetLastWriteTimeUtc(edlPath);
-        var filterer = new AudioTrackFilterer(_config.FfmpegPath, _logger);
+        var filterer = new AudioTrackFilterer(_ffmpegPath, _logger);
         await filterer.FilterAsync(mediaPath, edlPath, cancellationToken).ConfigureAwait(false);
 
         var edlAppliedPath = Path.Combine(Path.GetDirectoryName(edlPath)!, EdlAppliedMarker);
@@ -155,10 +161,10 @@ public class WhisperProcessor
     /// </summary>
     public async Task ProcessAsync(string mediaPath, string outputDir, CancellationToken cancellationToken)
     {
-        if (!File.Exists(_config.WhisperModel))
+        if (!File.Exists(_whisperModelPath))
         {
             throw new FileNotFoundException(
-                $"Whisper model not found: '{_config.WhisperModel}'. Set Whisper Model in the plugin settings to the full path of a .bin model file.");
+                $"Whisper model not found: '{_whisperModelPath}'. Set Whisper Model in the plugin settings to the full path of a .bin model file.");
         }
 
         Directory.CreateDirectory(outputDir);
@@ -260,7 +266,7 @@ public class WhisperProcessor
 
         // Without an explicit map, ffmpeg picks the default audio track, which is the muted filtered track
         // on files this plugin has already processed.
-        var audioStreamIndex = await new AudioTrackFilterer(_config.FfmpegPath, _logger)
+        var audioStreamIndex = await new AudioTrackFilterer(_ffmpegPath, _logger)
             .FindTranscriptionStreamIndexAsync(inputPath, cancellationToken)
             .ConfigureAwait(false);
         var audioMap = audioStreamIndex == null ? Array.Empty<string>() : new[] { "-map", $"0:{audioStreamIndex}" };
@@ -276,7 +282,7 @@ public class WhisperProcessor
         {
             // A second output in the same ffmpeg run avoids reading the whole media file twice.
             var exitCode = await ProcessRunner.RunLoggedAsync(
-                _config.FfmpegPath,
+                _ffmpegPath,
                 audioArguments.Concat(new[] { "-map", $"0:{subtitleStreamIndex}", "-c:s", "srt", subtitlesPath }),
                 "ffmpeg",
                 _logger,
@@ -295,7 +301,7 @@ public class WhisperProcessor
         }
 
         var audioExitCode = await ProcessRunner.RunLoggedAsync(
-            _config.FfmpegPath,
+            _ffmpegPath,
             audioArguments,
             "ffmpeg",
             _logger,
@@ -322,7 +328,7 @@ public class WhisperProcessor
         try
         {
             var result = await ProcessRunner.RunAsync(
-                AudioTrackFilterer.GetFfprobePath(_config.FfmpegPath),
+                AudioTrackFilterer.GetFfprobePath(_ffmpegPath),
                 new[] { "-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s", mediaPath },
                 cancellationToken).ConfigureAwait(false);
 
@@ -414,8 +420,8 @@ public class WhisperProcessor
         var dtwArguments = dtwPreset == null ? Array.Empty<string>() : new[] { "--dtw", dtwPreset, "--no-flash-attn" };
 
         var exitCode = await ProcessRunner.RunLoggedAsync(
-            _config.WhisperCppPath,
-            new[] { "--model", _config.WhisperModel }
+            _whisperCppPath,
+            new[] { "--model", _whisperModelPath }
                 .Concat(dtwArguments)
                 .Concat(new[] { "--output-json-full", "--output-file", outputFileBase, wavPath }),
             "whisper-cpp",
