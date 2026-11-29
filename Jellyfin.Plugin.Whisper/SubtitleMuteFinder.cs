@@ -118,7 +118,11 @@ internal static class SubtitleMuteFinder
         {
             for (var i = 0; i <= cueWords.Count - entry.Count; i++)
             {
-                if (entry.Select((word, j) => cueWords[i + j] == word).All(isMatch => isMatch))
+                // Plural and possessive endings count only for single words, the same as in EdlGenerator.
+                var isMatch = entry.Count == 1
+                    ? EdlGenerator.IsMuteWordForm(cueWords[i], entry[0])
+                    : entry.Select((word, j) => cueWords[i + j] == word).All(isWordMatch => isWordMatch);
+                if (isMatch)
                 {
                     occurrences.Add((i, i + entry.Count - 1, string.Join(' ', entry)));
                 }

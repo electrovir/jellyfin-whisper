@@ -87,7 +87,7 @@ Open **Dashboard > Plugins > Whisper Transcription** in the Jellyfin web UI.
 | **ffmpeg Binary Path** | `ffmpeg` | Path to ffmpeg. Usually already available in Jellyfin. |
 | **Whisper Model** | *(empty - must be set)* | Full file path to a downloaded `.bin` model file (e.g. `~/ggml-medium.bin`). See [Prerequisites](#whisper-cpp). |
 | **Word Timing (DTW) Preset** | Auto | Passes `--dtw <preset> --no-flash-attn` to whisper-cli for accurate per-word timestamps. Auto picks the preset from the model file name (`ggml-medium.bin` is `medium`, `ggml-large-v3-turbo-q5_0.bin` is `large.v3.turbo`); pick one manually for a renamed model. Without DTW, word times are estimated and mutes can be off by seconds. Only affects newly transcribed files. |
-| **Mute Words / Phrases** | Common profanity list | One word or phrase per line. Case-insensitive. Punctuation is stripped when matching. Multi-word phrases match against consecutive whisper tokens. |
+| **Mute Words / Phrases** | Common profanity list | One word or phrase per line. Case-insensitive. Punctuation is stripped when matching. A word also matches with a plural or possessive ending (`asses`, `fucks`, `christ's`). Multi-word phrases match consecutive whole words, even when whisper splits the phrase across segments. |
 | **EDL Buffer (ms)** | `250` | Milliseconds of buffer added before and after each muted word to ensure full coverage. |
 
 ### Finding binary paths

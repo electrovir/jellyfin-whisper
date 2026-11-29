@@ -50,6 +50,7 @@ public class PluginConfiguration : BasePluginConfiguration
         "batshit",
         "bitch",
         "bitches",
+        "bitchy",
         "bitching",
         "bullshit",
         "christ",
@@ -77,6 +78,7 @@ public class PluginConfiguration : BasePluginConfiguration
         "shit",
         "shitface",
         "shithead",
+        "shitload",
         "shitting",
         "shitty",
         "smartass");

@@ -21,6 +21,11 @@ public class EdlGenerator
 {
     private const long MaxDtwTokenMs = 1500;
 
+    /// <summary>
+    /// Endings that still count as a mute word, such as "asses", "fucks", and "christ's".
+    /// </summary>
+    private static readonly string[] PluralSuffixes = { "'s", "es", "s", "'" };
+
     private static readonly Regex CensorPattern = new(@"^(-{3,}|\*{2,})", RegexOptions.Compiled);
 
     private readonly ILogger _logger;
@@ -45,10 +50,13 @@ public class EdlGenerator
         CancellationToken cancellationToken)
     {
         var muteEntries = ParseMuteWords(muteWordsText);
+        var edlPath = GetEdlPath(transcriptionJsonPath);
 
+        // An empty EDL still gets written so the filter step removes filtered tracks made from an older one.
         if (muteEntries.Count == 0)
         {
-            _logger.LogInformation("No mute words configured, skipping EDL generation for: {MediaPath}", mediaPath);
+            _logger.LogInformation("No mute words configured, writing empty EDL for: {MediaPath}", mediaPath);
+            await WriteEdlAsync(edlPath, new List<MuteRegion>(), cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -67,6 +75,7 @@ public class EdlGenerator
         if (whisperOutput?.Transcription == null || whisperOutput.Transcription.Count == 0)
         {
             _logger.LogWarning("No transcription data found in: {Path}", transcriptionJsonPath);
+            await WriteEdlAsync(edlPath, new List<MuteRegion>(), cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -88,14 +97,7 @@ public class EdlGenerator
             regions.AddRange(subtitleRegions);
         }
 
-        if (regions.Count == 0)
-        {
-            _logger.LogInformation("No mute words found in transcription for: {MediaPath}", mediaPath);
-            return;
-        }
-
         var merged = MergeRegions(regions);
-        var edlPath = GetEdlPath(transcriptionJsonPath);
 
         await WriteEdlAsync(edlPath, merged, cancellationToken).ConfigureAwait(false);
 
@@ -162,6 +164,8 @@ public class EdlGenerator
         int bufferMs)
     {
         var regions = new List<MuteRegion>();
+        var allWords = new List<List<WhisperJsonToken>>();
+        var allCleanWords = new List<string>();
 
         foreach (var segment in segments)
         {
@@ -170,18 +174,21 @@ public class EdlGenerator
                 continue;
             }
 
-            // whisper splits some words across tokens (" sh", "itting"), so match whole words
-            // and also each piece, which keeps matching words like "ass" in " ass", "es".
-            foreach (var word in GroupTokensIntoWords(segment.Tokens))
+            // whisper splits some words across tokens (" sh", "itting"), so match whole words.
+            // Matching each piece instead mutes words like "assuming" (" Ass", "uming") and "Christmas".
+            var words = GroupTokensIntoWords(segment.Tokens);
+            var cleanWords = words.Select(word => string.Concat(word.Select(t => StripPunctuation(t.Text)))).ToList();
+            allWords.AddRange(words);
+            allCleanWords.AddRange(cleanWords);
+            for (var i = 0; i < words.Count; i++)
             {
-                var clean = string.Concat(word.Select(t => StripPunctuation(t.Text)));
-                if (singleWords.Contains(clean)
-                    || word.Any(t => singleWords.Contains(StripPunctuation(t.Text))))
+                var cleanWord = cleanWords[i];
+                if (singleWords.Any(muteWord => IsMuteWordForm(cleanWord, muteWord)))
                 {
                     regions.Add(new MuteRegion(
-                        Math.Max(0, word[0].Offsets.From - bufferMs),
-                        word[^1].Offsets.To + bufferMs,
-                        clean));
+                        Math.Max(0, words[i][0].Offsets.From - bufferMs),
+                        words[i][^1].Offsets.To + bufferMs,
+                        cleanWords[i]));
                 }
             }
 
@@ -211,40 +218,40 @@ public class EdlGenerator
                     segment.Tokens[last].Offsets.To + bufferMs,
                     string.Concat(segment.Tokens.Skip(i).Take(last - i + 1).Select(t => t.Text)).Trim()));
             }
+        }
 
-            // Match multi-word phrases against consecutive tokens.
-            foreach (var phrase in phrases)
+        // Match multi-word phrases against whole words, so punctuation tokens such as the comma in
+        // "Oh, my God" don't break the match. Words from every segment are matched together because
+        // whisper can split one phrase across segments ("Oh" then "My god, dude...").
+        foreach (var phrase in phrases)
+        {
+            for (var i = 0; i <= allWords.Count - phrase.Length; i++)
             {
-                if (phrase.Length > segment.Tokens.Count)
+                if (!phrase.Select((part, j) => string.Equals(allCleanWords[i + j], part, StringComparison.OrdinalIgnoreCase)).All(isMatch => isMatch))
                 {
                     continue;
                 }
 
-                for (var i = 0; i <= segment.Tokens.Count - phrase.Length; i++)
-                {
-                    var matches = true;
-                    for (var j = 0; j < phrase.Length; j++)
-                    {
-                        var clean = StripPunctuation(segment.Tokens[i + j].Text.Trim());
-                        if (!string.Equals(clean, phrase[j], StringComparison.OrdinalIgnoreCase))
-                        {
-                            matches = false;
-                            break;
-                        }
-                    }
-
-                    if (matches)
-                    {
-                        regions.Add(new MuteRegion(
-                            Math.Max(0, segment.Tokens[i].Offsets.From - bufferMs),
-                            segment.Tokens[i + phrase.Length - 1].Offsets.To + bufferMs,
-                            string.Join(" ", phrase)));
-                    }
-                }
+                // Mute each word on its own: DTW can put a pause of many seconds between them.
+                regions.AddRange(allWords.Skip(i).Take(phrase.Length).Select(word => new MuteRegion(
+                    Math.Max(0, word[0].Offsets.From - bufferMs),
+                    word[^1].Offsets.To + bufferMs,
+                    string.Join(" ", phrase))));
             }
         }
 
         return regions;
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="word"/> is <paramref name="muteWord"/>, ignoring case,
+    /// or is it followed by one of <see cref="PluralSuffixes"/>.
+    /// </summary>
+    internal static bool IsMuteWordForm(string word, string muteWord)
+    {
+        return word.StartsWith(muteWord, StringComparison.OrdinalIgnoreCase)
+            && (word.Length == muteWord.Length
+                || PluralSuffixes.Any(suffix => string.Equals(word.Substring(muteWord.Length), suffix, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static List<List<WhisperJsonToken>> GroupTokensIntoWords(List<WhisperJsonToken> tokens)
@@ -283,6 +290,11 @@ public class EdlGenerator
 
     private static List<MuteRegion> MergeRegions(List<MuteRegion> regions)
     {
+        if (regions.Count == 0)
+        {
+            return new List<MuteRegion>();
+        }
+
         var sorted = regions.OrderBy(r => r.StartMs).ToList();
         var merged = new List<MuteRegion> { sorted[0] };
 
@@ -320,7 +332,18 @@ public class EdlGenerator
                 r.EndMs / 1000.0,
                 r.MatchedWord));
 
-        await File.WriteAllLinesAsync(edlPath, lines, cancellationToken).ConfigureAwait(false);
+        // The queue can read this EDL while Regenerate All EDL Files rewrites it, so swap in a finished
+        // file instead of truncating the one being read. A unique name keeps two writers apart.
+        var tempPath = $"{edlPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllLinesAsync(tempPath, lines, cancellationToken).ConfigureAwait(false);
+            File.Move(tempPath, edlPath, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(tempPath);
+        }
     }
 
     internal sealed record MuteRegion(long StartMs, long EndMs, string MatchedWord);
