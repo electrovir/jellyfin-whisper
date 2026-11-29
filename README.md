@@ -110,7 +110,7 @@ ls $(brew --prefix whisper-cpp)/bin/
 
 ### Actions
 
-- **Regenerate All EDL Files** -- Re-creates EDL files from existing transcription JSON using the current word list. Also clears `.edl-applied` markers so filtered audio tracks will be re-created with the updated word list on the next processing run.
+- **Regenerate All EDL Files** -- Re-creates EDL files from existing transcription JSON using the current word list. Also clears `.edl-applied` markers and re-queues those items, so filtered audio tracks are re-created with the updated word list in the background right away.
 - **Reset All Transcriptions** -- Wipes `.complete` markers so all media will be re-transcribed on the next run.
 
 ## Excluding Files and Folders

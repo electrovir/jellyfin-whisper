@@ -33,6 +33,8 @@ public class WhisperQueueService : IHostedService, IDisposable
 
     private const int MaxConsecutiveFailures = 5;
 
+    private int _isRegeneratingEdls;
+
     private CancellationTokenSource? _cts;
     private Task? _consumerTask;
 
@@ -75,7 +77,7 @@ public class WhisperQueueService : IHostedService, IDisposable
             return false;
         }
 
-        _channel.Writer.TryWrite(new QueueEntry(mediaPath, force));
+        _channel.Writer.TryWrite(new QueueEntry(mediaPath));
         return true;
     }
 
@@ -171,7 +173,106 @@ public class WhisperQueueService : IHostedService, IDisposable
         WhisperFileLogger.Info($"Library scan complete: queued {queued} unprocessed item(s).");
     }
 
-    private void RefreshLibraryItem(string mediaPath)
+    /// <summary>
+    /// Starts regenerating every EDL from its existing transcription on a background thread.
+    /// Returns false without starting when a regeneration is already running.
+    /// </summary>
+    public bool TryStartEdlRegeneration()
+    {
+        if (Interlocked.Exchange(ref _isRegeneratingEdls, 1) == 1)
+        {
+            return false;
+        }
+
+        var cancellationToken = _cts?.Token ?? CancellationToken.None;
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await RegenerateEdlsAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Server shutting down.
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "EDL regeneration failed.");
+                    WhisperFileLogger.Error($"EDL regeneration failed: {ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _isRegeneratingEdls, 0);
+                }
+            },
+            CancellationToken.None);
+
+        return true;
+    }
+
+    private async Task RegenerateEdlsAsync(CancellationToken cancellationToken)
+    {
+        var config = WhisperPlugin.Instance?.Configuration ?? new PluginConfiguration();
+        var items = _libraryManager.GetItemList(new InternalItemsQuery
+        {
+            IncludeItemTypes = new[] { BaseItemKind.Movie, BaseItemKind.Episode },
+            IsVirtualItem = false,
+            Recursive = true,
+        });
+
+        var generated = 0;
+        var edlGenerator = new EdlGenerator(_logger);
+
+        foreach (var item in items)
+        {
+            if (string.IsNullOrEmpty(item.Path))
+            {
+                continue;
+            }
+
+            var whisperDir = WhisperProcessor.GetWhisperDirectory(item.Path);
+            var transcriptionPath = Path.Combine(whisperDir, "transcription.json");
+
+            if (!File.Exists(transcriptionPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                await edlGenerator.GenerateAsync(
+                    transcriptionPath,
+                    item.Path,
+                    config.MuteWords,
+                    config.EdlBufferMs,
+                    cancellationToken).ConfigureAwait(false);
+
+                // Delete .edl-applied marker so filtered audio tracks will be
+                // re-created with the updated EDL on the next processing run.
+                var edlAppliedPath = Path.Combine(whisperDir, ".edl-applied");
+                if (File.Exists(edlAppliedPath))
+                {
+                    File.Delete(edlAppliedPath);
+                }
+
+                generated++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(ex, "Failed to generate EDL for: {Path}", item.Path);
+                WhisperFileLogger.Error($"Failed to generate EDL for: {item.Path} - {ex.Message}");
+            }
+        }
+
+        // Re-scan so items with deleted .edl-applied markers get re-queued for filtering.
+        EnqueueUnprocessedItems();
+
+        _logger.LogInformation("Regenerated {Count} EDL file(s). Items will be re-filtered in the background.", generated);
+        WhisperFileLogger.Info($"Regenerated {generated} EDL file(s). Items will be re-filtered in the background.");
+    }
+
+    private async Task RefreshLibraryItemAsync(string mediaPath)
     {
         try
         {
@@ -183,7 +284,8 @@ public class WhisperQueueService : IHostedService, IDisposable
 
             foreach (var item in items)
             {
-                _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, CancellationToken.None);
+                await _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, CancellationToken.None)
+                    .ConfigureAwait(false);
                 WhisperFileLogger.Info($"Notified Jellyfin of file change: {mediaPath}");
             }
         }
@@ -214,6 +316,7 @@ public class WhisperQueueService : IHostedService, IDisposable
         {
             await foreach (var entry in _channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
+                var isSuccess = false;
                 try
                 {
                     var plugin = WhisperPlugin.Instance;
@@ -241,8 +344,9 @@ public class WhisperQueueService : IHostedService, IDisposable
                         WhisperFileLogger.Info($"Re-filtering: {entry.MediaPath}");
                         await processor.ApplyEdlFilteringAsync(entry.MediaPath, whisperDir, cancellationToken).ConfigureAwait(false);
                         consecutiveFailures = 0;
+                        isSuccess = true;
                         WhisperFileLogger.Info($"Re-filtering complete: {entry.MediaPath}");
-                        RefreshLibraryItem(entry.MediaPath);
+                        await RefreshLibraryItemAsync(entry.MediaPath).ConfigureAwait(false);
                     }
                     else
                     {
@@ -252,8 +356,9 @@ public class WhisperQueueService : IHostedService, IDisposable
 
                         await processor.ProcessAsync(entry.MediaPath, whisperDir, cancellationToken).ConfigureAwait(false);
                         consecutiveFailures = 0;
+                        isSuccess = true;
                         WhisperFileLogger.Info($"Complete: {entry.MediaPath}");
-                        RefreshLibraryItem(entry.MediaPath);
+                        await RefreshLibraryItemAsync(entry.MediaPath).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -285,6 +390,13 @@ public class WhisperQueueService : IHostedService, IDisposable
                 finally
                 {
                     _pending.TryRemove(entry.MediaPath, out _);
+
+                    // A successful run leaves the marker unset only when Regenerate All EDL Files rewrote the
+                    // EDL mid-filter. Its own re-queue skipped this item because it was still pending.
+                    if (isSuccess && WhisperProcessor.NeedsEdlFiltering(WhisperProcessor.GetWhisperDirectory(entry.MediaPath)))
+                    {
+                        TryEnqueue(entry.MediaPath);
+                    }
                 }
             }
         }
@@ -294,5 +406,5 @@ public class WhisperQueueService : IHostedService, IDisposable
         }
     }
 
-    private sealed record QueueEntry(string MediaPath, bool Force);
+    private sealed record QueueEntry(string MediaPath);
 }

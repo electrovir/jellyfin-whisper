@@ -1,7 +1,5 @@
 using System;
 using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -88,75 +86,14 @@ public class WhisperController : ControllerBase
     }
 
     /// <summary>
-    /// Regenerates EDL mute files for all media items that already have
-    /// whisper transcription JSON. Does not re-run whisper-cpp.
-    /// Useful after changing the mute word list or buffer setting.
+    /// Starts regenerating EDL mute files in the background for all media items that already have
+    /// whisper transcription JSON, then re-queues them for filtering. Does not re-run whisper-cpp.
+    /// Returns immediately; <c>started</c> is false when a regeneration is already running.
     /// </summary>
     [HttpPost("RegenerateEdls")]
-    public async Task<IActionResult> RegenerateEdls()
+    public IActionResult RegenerateEdls()
     {
-        var config = WhisperPlugin.Instance?.Configuration ?? new PluginConfiguration();
-
-        if (string.IsNullOrWhiteSpace(config.MuteWords))
-        {
-            return Ok(new { generated = 0, message = "No mute words configured." });
-        }
-
-        var items = _libraryManager.GetItemList(new InternalItemsQuery
-        {
-            IncludeItemTypes = new[] { BaseItemKind.Movie, BaseItemKind.Episode },
-            IsVirtualItem = false,
-            Recursive = true,
-        });
-
-        var generated = 0;
-        var edlGenerator = new EdlGenerator(_logger);
-
-        foreach (var item in items)
-        {
-            if (string.IsNullOrEmpty(item.Path))
-            {
-                continue;
-            }
-
-            var whisperDir = WhisperProcessor.GetWhisperDirectory(item.Path);
-            var transcriptionPath = Path.Combine(whisperDir, "transcription.json");
-
-            if (!System.IO.File.Exists(transcriptionPath))
-            {
-                continue;
-            }
-
-            try
-            {
-                await edlGenerator.GenerateAsync(
-                    transcriptionPath,
-                    item.Path,
-                    config.MuteWords,
-                    config.EdlBufferMs,
-                    CancellationToken.None).ConfigureAwait(false);
-
-                // Delete .edl-applied marker so filtered audio tracks will be
-                // re-created with the updated EDL on the next processing run.
-                var edlAppliedPath = Path.Combine(whisperDir, ".edl-applied");
-                if (System.IO.File.Exists(edlAppliedPath))
-                {
-                    System.IO.File.Delete(edlAppliedPath);
-                }
-
-                generated++;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to generate EDL for: {Path}", item.Path);
-            }
-        }
-
-        // Re-scan so items with deleted .edl-applied markers get re-queued for filtering.
-        _queueService.EnqueueUnprocessedItems();
-
-        _logger.LogInformation("Regenerated {Count} EDL file(s). Items will be re-filtered on next processing run.", generated);
-        return Ok(new { generated });
+        return Ok(new { started = _queueService.TryStartEdlRegeneration() });
     }
 
     /// <summary>

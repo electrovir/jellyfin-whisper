@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -108,7 +107,6 @@ public class WhisperProcessor
     public async Task ApplyEdlFilteringAsync(string mediaPath, string outputDir, CancellationToken cancellationToken)
     {
         var edlPath = Path.Combine(outputDir, "transcription.edl");
-        var edlAppliedPath = Path.Combine(outputDir, EdlAppliedMarker);
 
         if (!File.Exists(edlPath))
         {
@@ -116,13 +114,29 @@ public class WhisperProcessor
         }
 
         WhisperFileLogger.Info($"Re-applying EDL as filtered audio tracks to: {mediaPath}");
+        await FilterAndMarkAppliedAsync(mediaPath, edlPath, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task FilterAndMarkAppliedAsync(string mediaPath, string edlPath, CancellationToken cancellationToken)
+    {
+        var edlWriteTime = File.GetLastWriteTimeUtc(edlPath);
         var filterer = new AudioTrackFilterer(_config.FfmpegPath, _logger);
         await filterer.FilterAsync(mediaPath, edlPath, cancellationToken).ConfigureAwait(false);
 
+        var edlAppliedPath = Path.Combine(Path.GetDirectoryName(edlPath)!, EdlAppliedMarker);
         await File.WriteAllTextAsync(
             edlAppliedPath,
             $"Applied at {DateTime.UtcNow:O}",
             cancellationToken).ConfigureAwait(false);
+
+        // Regenerate All EDL Files can rewrite the EDL while ffmpeg runs. It writes the EDL before
+        // deleting the marker, so checking only after writing the marker can't miss a rewrite.
+        // The queue sees the missing marker and re-filters with the new EDL.
+        if (File.GetLastWriteTimeUtc(edlPath) != edlWriteTime)
+        {
+            File.Delete(edlAppliedPath);
+            WhisperFileLogger.Info($"EDL changed during filtering, re-queuing to filter again: {mediaPath}");
+        }
     }
 
     /// <summary>
@@ -169,7 +183,7 @@ public class WhisperProcessor
             var transcriptionPath = Path.Combine(outputDir, "transcription.json");
             var edlPath = EdlGenerator.GetEdlPath(transcriptionPath);
 
-            if (File.Exists(transcriptionPath) && !string.IsNullOrWhiteSpace(_config.MuteWords))
+            if (File.Exists(transcriptionPath))
             {
                 _logger.LogInformation("Generating EDL for: {MediaPath}", mediaPath);
                 var edlGenerator = new EdlGenerator(_logger);
@@ -181,18 +195,11 @@ public class WhisperProcessor
                     cancellationToken).ConfigureAwait(false);
             }
 
-            // Apply EDL mute regions as filtered audio tracks in the MKV.
-            var edlAppliedPath = Path.Combine(outputDir, EdlAppliedMarker);
-            if (File.Exists(edlPath) && !File.Exists(edlAppliedPath))
+            // Always re-filter after a fresh transcription: filtered tracks from an earlier one are stale.
+            if (File.Exists(edlPath))
             {
                 WhisperFileLogger.Info($"Step 4/4: Applying EDL as filtered audio tracks to: {mediaPath}");
-                var filterer = new AudioTrackFilterer(_config.FfmpegPath, _logger);
-                await filterer.FilterAsync(mediaPath, edlPath, cancellationToken).ConfigureAwait(false);
-
-                await File.WriteAllTextAsync(
-                    edlAppliedPath,
-                    $"Applied at {DateTime.UtcNow:O}",
-                    cancellationToken).ConfigureAwait(false);
+                await FilterAndMarkAppliedAsync(mediaPath, edlPath, cancellationToken).ConfigureAwait(false);
             }
 
             // Write completion marker so we know this file was fully processed.
@@ -256,19 +263,23 @@ public class WhisperProcessor
         var audioStreamIndex = await new AudioTrackFilterer(_config.FfmpegPath, _logger)
             .FindTranscriptionStreamIndexAsync(inputPath, cancellationToken)
             .ConfigureAwait(false);
-        var audioMap = audioStreamIndex == null ? string.Empty : $"-map 0:{audioStreamIndex} ";
+        var audioMap = audioStreamIndex == null ? Array.Empty<string>() : new[] { "-map", $"0:{audioStreamIndex}" };
 
         // Extract audio as 16 kHz mono 16-bit PCM WAV (required by whisper.cpp).
-        var audioArguments = $"-i \"{inputPath}\" {audioMap}-ar 16000 -ac 1 -c:a pcm_s16le \"{wavPath}\" -y";
+        var audioArguments = new[] { "-i", inputPath }
+            .Concat(audioMap)
+            .Concat(new[] { "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath, "-y" })
+            .ToList();
 
         var subtitleStreamIndex = await FindTextSubtitleStreamAsync(inputPath, cancellationToken).ConfigureAwait(false);
         if (subtitleStreamIndex != null)
         {
             // A second output in the same ffmpeg run avoids reading the whole media file twice.
-            var exitCode = await RunProcessAsync(
+            var exitCode = await ProcessRunner.RunLoggedAsync(
                 _config.FfmpegPath,
-                $"{audioArguments} -map 0:{subtitleStreamIndex} -c:s srt \"{subtitlesPath}\"",
+                audioArguments.Concat(new[] { "-map", $"0:{subtitleStreamIndex}", "-c:s", "srt", subtitlesPath }),
                 "ffmpeg",
+                _logger,
                 cancellationToken).ConfigureAwait(false);
 
             if (exitCode == 0)
@@ -283,10 +294,11 @@ public class WhisperProcessor
             }
         }
 
-        var audioExitCode = await RunProcessAsync(
+        var audioExitCode = await ProcessRunner.RunLoggedAsync(
             _config.FfmpegPath,
             audioArguments,
             "ffmpeg",
+            _logger,
             cancellationToken).ConfigureAwait(false);
 
         if (audioExitCode != 0)
@@ -307,34 +319,19 @@ public class WhisperProcessor
     /// </summary>
     private async Task<int?> FindTextSubtitleStreamAsync(string mediaPath, CancellationToken cancellationToken)
     {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = AudioTrackFilterer.GetFfprobePath(_config.FfmpegPath),
-                Arguments = $"-v quiet -print_format json -show_streams -select_streams s \"{mediaPath}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            },
-        };
-
         try
         {
-            process.Start();
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            var stdout = await stdoutTask.ConfigureAwait(false);
-            await stderrTask.ConfigureAwait(false);
+            var result = await ProcessRunner.RunAsync(
+                AudioTrackFilterer.GetFfprobePath(_config.FfmpegPath),
+                new[] { "-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s", mediaPath },
+                cancellationToken).ConfigureAwait(false);
 
-            if (process.ExitCode != 0)
+            if (result.ExitCode != 0)
             {
                 return null;
             }
 
-            var streams = JsonSerializer.Deserialize<SubtitleProbeResult>(stdout)?.Streams ?? new List<SubtitleProbeStream>();
+            var streams = JsonSerializer.Deserialize<SubtitleProbeResult>(result.Stdout)?.Streams ?? new List<SubtitleProbeStream>();
 
             return streams
                 .Where(s => TextSubtitleCodecs.Contains(s.CodecName ?? string.Empty))
@@ -414,12 +411,15 @@ public class WhisperProcessor
 
         // whisper.cpp silently skips DTW when flash attention is on, which is its default.
         var dtwPreset = GetDtwPreset(_config);
-        var dtwArguments = dtwPreset == null ? string.Empty : $"--dtw {dtwPreset} --no-flash-attn ";
+        var dtwArguments = dtwPreset == null ? Array.Empty<string>() : new[] { "--dtw", dtwPreset, "--no-flash-attn" };
 
-        var exitCode = await RunProcessAsync(
+        var exitCode = await ProcessRunner.RunLoggedAsync(
             _config.WhisperCppPath,
-            $"--model \"{_config.WhisperModel}\" {dtwArguments}--output-json-full --output-file \"{outputFileBase}\" \"{wavPath}\"",
+            new[] { "--model", _config.WhisperModel }
+                .Concat(dtwArguments)
+                .Concat(new[] { "--output-json-full", "--output-file", outputFileBase, wavPath }),
             "whisper-cpp",
+            _logger,
             cancellationToken).ConfigureAwait(false);
 
         if (exitCode != 0)
@@ -434,61 +434,6 @@ public class WhisperProcessor
             throw new InvalidOperationException(
                 $"whisper-cpp did not produce expected output file: {expectedOutput}");
         }
-    }
-
-    private async Task<int> RunProcessAsync(
-        string fileName,
-        string arguments,
-        string processName,
-        CancellationToken cancellationToken)
-    {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            },
-        };
-
-        process.Start();
-
-        // Kill the process if cancellation is requested (e.g. server shutdown).
-        using var registration = cancellationToken.Register(() =>
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                // Process may have already exited.
-            }
-        });
-
-        // Read stdout/stderr asynchronously to prevent buffer deadlocks.
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-        var stderr = await stderrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            _logger.LogError(
-                "{ProcessName} failed (exit code {ExitCode}). stderr:\n{Stderr}",
-                processName,
-                process.ExitCode,
-                stderr);
-            WhisperFileLogger.Error($"{processName} failed (exit code {process.ExitCode}). stderr: {stderr}");
-        }
-
-        return process.ExitCode;
     }
 
     private sealed class SubtitleProbeResult
